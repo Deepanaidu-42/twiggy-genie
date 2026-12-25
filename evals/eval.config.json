@@ -1,0 +1,16 @@
+{
+  "apiBaseUrl": "http://localhost:4000",
+  "datasetDir": "../backend/dataset",
+  "outputDir": "./reports",
+  "expectedModel": "gemini-helium",
+  "intentLimit": 40,
+  "requestTimeoutMs": 60000,
+  "concurrency": 1,
+  "highValueThresholdInr": 2000,
+  "cleanupEvalUsers": true,
+  "pricingPerMillionTokensUsd": {
+    "input": null,
+    "output": null,
+    "note": "Populate with current published Gemini API rates for your tier to compute estimated USD cost once usage metadata is available."
+  }
+}

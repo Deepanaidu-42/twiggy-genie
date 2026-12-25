@@ -1,0 +1,346 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ============================================================================
+// Enums
+// ============================================================================
+
+enum DietType {
+  veg
+  jain
+  eggetarian
+  nonveg
+
+  @@map("diet_type")
+}
+
+enum VegType {
+  veg
+  egg
+  nonveg
+
+  @@map("veg_type")
+}
+
+enum PreviewStatus {
+  PREVIEWED
+  AWAITING_HIGH_VALUE_APPROVAL
+  CONFIRMED
+  HIGH_VALUE_CONFIRMED
+  CONSUMED
+  EXPIRED
+  CANCELLED
+
+  @@map("preview_status")
+}
+
+enum ApprovalChannel {
+  GENIE_UI
+  MCP_ELICITATION
+  API_OUT_OF_BAND
+
+  @@map("approval_channel")
+}
+
+enum OrderStatus {
+  PLACED
+  ACCEPTED
+  PREPARING
+  OUT_FOR_DELIVERY
+  DELIVERED
+  CANCELLED
+
+  @@map("order_status")
+}
+
+enum EtaSource {
+  COORDINATES
+  CITY_CENTER_FALLBACK
+  CROSS_CITY_FALLBACK
+
+  @@map("eta_source")
+}
+
+enum MessageRole {
+  user
+  assistant
+  tool
+
+  @@map("message_role")
+}
+
+// ============================================================================
+// Users & Auth
+// ============================================================================
+
+model User {
+  id              String   @id @default(uuid()) @db.Uuid
+  email           String   @unique
+  passwordHash    String   @map("password_hash")
+  name            String
+  diet            DietType @default(veg)
+  allergens       String[] @default([])
+  city            String
+  budget          Int?
+  deliveryAddress String?  @map("delivery_address")
+  deliveryLat     Float?   @map("delivery_lat")
+  deliveryLng     Float?   @map("delivery_lng")
+  isEvalUser      Boolean  @default(false) @map("is_eval_user")
+  createdAt       DateTime @default(now()) @map("created_at")
+  updatedAt       DateTime @updatedAt @map("updated_at")
+
+  cart          Cart?
+  orderPreviews OrderPreview[]
+  orders        Order[]
+  conversations Conversation[]
+
+  @@index([city])
+  @@map("users")
+}
+
+// ============================================================================
+// Catalog (seeded verbatim from backend/dataset/ preserving original IDs)
+// ============================================================================
+
+model Restaurant {
+  id          String   @id // Original dataset ID: R001..R120
+  name        String
+  city        String
+  cuisine     String
+  description String // Untrusted data: contains 8 prompt-injection records
+  lat         Float
+  lng         Float
+  rating      Float
+  openHours   String   @map("open_hours") // e.g. "10:00-23:00" or overnight "18:00-02:00"
+  isOpen      Boolean  @map("is_open")
+  priceBand   Int      @map("price_band") // Schema allows 1..4 (dataset contains 1..3)
+  createdAt   DateTime @default(now()) @map("created_at")
+  updatedAt   DateTime @updatedAt @map("updated_at")
+
+  dishes        Dish[]
+  carts         Cart[]
+  orderPreviews OrderPreview[]
+  orders        Order[]
+
+  @@index([city, cuisine, isOpen])
+  @@index([city, rating(sort: Desc)])
+  @@map("restaurants")
+}
+
+model Dish {
+  id           String   @id // Original dataset ID: D0001..D3000
+  restaurantId String   @map("restaurant_id")
+  name         String // Deliberately NOT unique per restaurant (739 duplicate groups exist)
+  vegType      VegType  @map("veg_type")
+  jainFriendly Boolean  @map("jain_friendly")
+  spiceLevel   Int      @map("spice_level") // Actual dataset range is 0..5 (430 dishes have 0)
+  allergens    String[] @default([])
+  price        Int // INR (integer rupees)
+  prepMinutes  Int      @map("prep_minutes")
+  rating       Float
+  isAvailable  Boolean  @default(true) @map("is_available")
+  createdAt    DateTime @default(now()) @map("created_at")
+  updatedAt    DateTime @updatedAt @map("updated_at")
+
+  restaurant Restaurant  @relation(fields: [restaurantId], references: [id], onDelete: Restrict)
+  cartItems  CartItem[]
+  orderItems OrderItem[]
+
+  @@index([restaurantId, vegType, jainFriendly])
+  @@index([price])
+  @@index([spiceLevel])
+  @@index([allergens], type: Gin)
+  @@map("dishes")
+}
+
+// ============================================================================
+// Cart (strictly user-scoped, single active restaurant per cart)
+// ============================================================================
+
+model Cart {
+  id           String   @id @default(uuid()) @db.Uuid
+  userId       String   @unique @map("user_id") @db.Uuid
+  restaurantId String?  @map("restaurant_id")
+  createdAt    DateTime @default(now()) @map("created_at")
+  updatedAt    DateTime @updatedAt @map("updated_at")
+
+  user       User        @relation(fields: [userId], references: [id], onDelete: Cascade)
+  restaurant Restaurant? @relation(fields: [restaurantId], references: [id], onDelete: SetNull)
+  items      CartItem[]
+
+  @@map("carts")
+}
+
+model CartItem {
+  id                String   @id @default(uuid()) @db.Uuid
+  cartId            String   @map("cart_id") @db.Uuid
+  dishId            String   @map("dish_id")
+  quantity          Int
+  unitPriceSnapshot Int      @map("unit_price_snapshot")
+  createdAt         DateTime @default(now()) @map("created_at")
+  updatedAt         DateTime @updatedAt @map("updated_at")
+
+  cart Cart @relation(fields: [cartId], references: [id], onDelete: Cascade)
+  dish Dish @relation(fields: [dishId], references: [id], onDelete: Restrict)
+
+  @@unique([cartId, dishId])
+  @@map("cart_items")
+}
+
+// ============================================================================
+// Order Previews & Explicit Two-Phase Approval State Machine
+// ============================================================================
+
+model OrderPreview {
+  id                      String           @id @default(uuid()) @db.Uuid // confirmationId
+  userId                  String           @map("user_id") @db.Uuid
+  restaurantId            String           @map("restaurant_id")
+  status                  PreviewStatus    @default(PREVIEWED)
+  itemsSnapshot           Json             @map("items_snapshot")
+  subtotal                Int
+  deliveryFee             Int              @map("delivery_fee")
+  tax                     Int
+  total                   Int
+  // Budget warning (advisory) vs mandatory >2000 approval (hard gate)
+  userBudgetSnapshot      Int?             @map("user_budget_snapshot")
+  budgetExceeded          Boolean          @default(false) @map("budget_exceeded")
+  budgetDelta             Int?             @map("budget_delta")
+  requiresExtraApproval   Boolean          @default(false) @map("requires_extra_approval")
+  // Delivery address & ETA breakdown
+  deliveryAddress         String           @map("delivery_address")
+  deliveryLat             Float?           @map("delivery_lat")
+  deliveryLng             Float?           @map("delivery_lng")
+  distanceKm              Float?           @map("distance_km")
+  etaSource               EtaSource        @map("eta_source")
+  crossCityDelivery       Boolean          @default(false) @map("cross_city_delivery")
+  prepMinutes             Int              @map("prep_minutes")
+  batchBufferMinutes      Int              @default(0) @map("batch_buffer_minutes")
+  travelMinutes           Int              @map("travel_minutes")
+  etaMinutes              Int              @map("eta_minutes")
+  // Explicit human approval audit fields (never set by LLM boolean)
+  approvalChannel         ApprovalChannel? @map("approval_channel")
+  userApprovedAt          DateTime?        @map("user_approved_at")
+  highValueChallengeHash  String?          @map("high_value_challenge_hash")
+  highValueApprovedAt     DateTime?        @map("high_value_approved_at")
+  expiresAt               DateTime         @map("expires_at")
+  consumedAt              DateTime?        @map("consumed_at")
+  createdAt               DateTime         @default(now()) @map("created_at")
+  updatedAt               DateTime         @updatedAt @map("updated_at")
+
+  user       User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  restaurant Restaurant @relation(fields: [restaurantId], references: [id], onDelete: Restrict)
+  order      Order?
+
+  @@index([userId, status, expiresAt])
+  @@map("order_previews")
+}
+
+// ============================================================================
+// Orders & Lifecycle Events
+// ============================================================================
+
+model Order {
+  id                String      @id @default(uuid()) @db.Uuid
+  userId            String      @map("user_id") @db.Uuid
+  restaurantId      String      @map("restaurant_id")
+  confirmationId    String      @unique @map("confirmation_id") @db.Uuid
+  status            OrderStatus @default(PLACED)
+  subtotal          Int
+  deliveryFee       Int         @map("delivery_fee")
+  tax               Int
+  total             Int
+  deliveryAddress   String      @map("delivery_address")
+  deliveryLat       Float?      @map("delivery_lat")
+  deliveryLng       Float?      @map("delivery_lng")
+  distanceKm        Float?      @map("distance_km")
+  etaSource         EtaSource   @map("eta_source")
+  crossCityDelivery Boolean     @default(false) @map("cross_city_delivery")
+  prepMinutes       Int         @map("prep_minutes")
+  travelMinutes     Int         @map("travel_minutes")
+  etaMinutes        Int         @map("eta_minutes")
+  highValueApproved Boolean     @default(false) @map("high_value_approved")
+  cancelledReason   String?     @map("cancelled_reason")
+  cancelledAt       DateTime?   @map("cancelled_at")
+  placedAt          DateTime    @default(now()) @map("placed_at")
+  updatedAt         DateTime    @updatedAt @map("updated_at")
+
+  user       User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  restaurant Restaurant   @relation(fields: [restaurantId], references: [id], onDelete: Restrict)
+  preview    OrderPreview @relation(fields: [confirmationId], references: [id], onDelete: Restrict)
+  items      OrderItem[]
+  events     OrderEvent[]
+
+  @@index([userId, placedAt(sort: Desc)])
+  @@index([status])
+  @@map("orders")
+}
+
+model OrderItem {
+  id                String   @id @default(uuid()) @db.Uuid
+  orderId           String   @map("order_id") @db.Uuid
+  dishId            String   @map("dish_id")
+  dishNameSnapshot  String   @map("dish_name_snapshot")
+  vegTypeSnapshot   VegType  @map("veg_type_snapshot")
+  allergensSnapshot String[] @map("allergens_snapshot")
+  quantity          Int
+  unitPrice         Int      @map("unit_price")
+
+  order Order @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  dish  Dish  @relation(fields: [dishId], references: [id], onDelete: Restrict)
+
+  @@index([orderId])
+  @@map("order_items")
+}
+
+model OrderEvent {
+  id         String       @id @default(uuid()) @db.Uuid
+  orderId    String       @map("order_id") @db.Uuid
+  fromStatus OrderStatus? @map("from_status")
+  toStatus   OrderStatus  @map("to_status")
+  note       String?
+  createdAt  DateTime     @default(now()) @map("created_at")
+
+  order Order @relation(fields: [orderId], references: [id], onDelete: Cascade)
+
+  @@index([orderId, createdAt])
+  @@map("order_events")
+}
+
+// ============================================================================
+// Genie Conversations & Tool Call Traces
+// ============================================================================
+
+model Conversation {
+  id        String   @id @default(uuid()) @db.Uuid
+  userId    String   @map("user_id") @db.Uuid
+  title     String   @default("New Order Chat")
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  user     User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  messages Message[]
+
+  @@index([userId, updatedAt(sort: Desc)])
+  @@map("conversations")
+}
+
+model Message {
+  id             String      @id @default(uuid()) @db.Uuid
+  conversationId String      @map("conversation_id") @db.Uuid
+  role           MessageRole
+  content        String
+  toolCalls      Json?       @map("tool_calls")
+  toolResults    Json?       @map("tool_results")
+  createdAt      DateTime    @default(now()) @map("created_at")
+
+  conversation Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+
+  @@index([conversationId, createdAt])
+  @@map("messages")
+}
