@@ -193,6 +193,9 @@ export function OnboardingView({ onAuthenticated }: OnboardingViewProps) {
                   </option>
                 ))}
               </select>
+              <p className="mt-1 text-xs text-stone-500">
+                Currently available cities: Bengaluru, Chennai, Delhi, Hyderabad, Mumbai, and Pune.
+              </p>
             </div>
 
             <div>
